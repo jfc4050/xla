@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+venv=$1
+
+rm -rf dist
+bazel clean --expunge
+
+cd ~/lws/jax && \
+python build/build.py build \
+    --wheels=jax,jaxlib,jax-cuda-plugin,jax-cuda-pjrt \
+    --local_xla_path=~/lws/xla/ \
+    --python_version=3.12 \
+    --verbose \
+    --cuda_version=13.0.0 \
+    --nccl_version=2.28.9 \
+    --bazel_options=--remote_cache=grpc://3.84.247.198:9092 && \
+uv pip install dist/*.whl --python $venv/bin/python

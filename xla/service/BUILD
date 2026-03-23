@@ -2952,6 +2952,22 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "dus_slice_forwarding",
+    srcs = ["dus_slice_forwarding.cc"],
+    hdrs = ["dus_slice_forwarding.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_library(
     name = "scan_loop_accumulator_input_unification",
     srcs = ["scan_loop_accumulator_input_unification.cc"],
     hdrs = ["scan_loop_accumulator_input_unification.h"],

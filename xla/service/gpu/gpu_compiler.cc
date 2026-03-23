@@ -105,6 +105,7 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/dot_operand_converter.h"
 #include "xla/backends/gpu/transforms/dot_strength_reduction.h"
 #include "xla/backends/gpu/transforms/double_buffer_loop_unrolling.h"
+#include "xla/service/while_loop_unroller.h"
 #include "xla/backends/gpu/transforms/dynamic_slice_fusion_rewriter.h"
 #include "xla/backends/gpu/transforms/estimate_cub_scratch_size.h"
 #include "xla/backends/gpu/transforms/explicit_collectives_group_async_wrapper.h"
@@ -243,6 +244,7 @@ limitations under the License.
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
 #include "xla/service/debug/unstable_reduction_detector.h"
+#include "xla/service/dus_slice_forwarding.h"
 #include "xla/service/dump.h"
 #include "xla/service/dynamic_dimension_inference.h"
 #include "xla/service/dynamic_padder.h"
@@ -1221,10 +1223,24 @@ void AddDoubleBufferingPasses(const HloModule& module,
   }
   if (opts.xla_gpu_enable_while_loop_unrolling() ==
       DebugOptions::WHILE_LOOP_UNROLLING_FULL_UNROLL) {
-    LOG_IF(WARNING, unroll_strategy.has_value())
-        << "Overriding double buffering set via "
-           "`xla_gpu_enable_while_loop_double_buffering` flag.";
-    unroll_strategy = DoubleBufferLoopUnrolling::UnrollStrategy::kFullUnroll;
+    // Use WhileLoopUnroller instead of DoubleBufferLoopUnrolling for full
+    // unroll. WhileLoopUnroller replaces the induction variable with constants
+    // per iteration, which enables downstream passes to eliminate
+    // dynamic-update-slice accumulation chains and break cross-iteration
+    // dependencies. This allows reduce-scatters to be issued per-layer rather
+    // than after all iterations complete.
+    pipeline.AddPass<WhileLoopSimplifier>();
+    pipeline.AddPass<WhileLoopUnroller>(
+        /*unroll_factor=*/-1, /*wrap_in_trivial_loop=*/false,
+        UnrollConfig{/*trip_count_threshold=*/128,
+                     /*instruction_count_threshold=*/50000,
+                     /*expand_factor_threshold=*/5000000});
+    pipeline.AddPass<WhileLoopSimplifier>();
+    pipeline.AddPass<TupleSimplifier>();
+    pipeline.AddPass<DusSliceForwarding>();
+    pipeline.AddPass<HloDCE>();
+    pipeline.AddPass<ScalarConstantSinker>();
+    return;
   }
   if (opts.xla_gpu_enable_while_loop_unrolling() ==
           DebugOptions::WHILE_LOOP_UNROLLING_AUTO_UNROLL &&
@@ -1235,6 +1251,7 @@ void AddDoubleBufferingPasses(const HloModule& module,
   if (unroll_strategy.has_value()) {
     pipeline.AddPass<WhileLoopSimplifier>();
     pipeline.AddPass<DoubleBufferLoopUnrolling>(*unroll_strategy);
+    pipeline.AddPass<WhileLoopSimplifier>();
     pipeline.AddPass<TupleSimplifier>();
     pipeline.AddPass<HloDCE>();
     pipeline.AddPass<ScalarConstantSinker>();

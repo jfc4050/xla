@@ -1292,8 +1292,19 @@ std::optional<int64_t> AdvancedMatchShapeCoveringDynamicIndexInstruction(
   std::optional<int64_t> trip_count =
       MatchTrivialLoopTripCount(while_op, *indvar_tuple_idx, indvar_iter_val);
   if (!trip_count.has_value()) {
-    VLOG(3) << "Loop doesn't have trivial trip count";
-    return std::nullopt;
+    // Fall back to known_trip_count from backend config. This handles cases
+    // where fusion passes have already run and the induction variable update
+    // is inside a fusion, making pattern matching fail.
+    auto backend_config =
+        while_op->backend_config<WhileLoopBackendConfig>();
+    if (backend_config.ok() && backend_config->has_known_trip_count()) {
+      trip_count = backend_config->known_trip_count().n();
+      VLOG(3) << "Using known_trip_count from backend config: "
+              << *trip_count;
+    } else {
+      VLOG(3) << "Loop doesn't have trivial trip count";
+      return std::nullopt;
+    }
   }
 
   VLOG(3) << "Loop trip count " << trip_count.value();

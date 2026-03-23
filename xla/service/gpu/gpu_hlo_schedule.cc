@@ -892,6 +892,7 @@ SchedulerConfig MakeGPUSchedulerConfig(uint64_t memory_limit,
   config.aggressive_scheduling_policies = true;
   config.schedule_send_recvs = true;
   config.memory_limit = memory_limit;
+  config.top_down_scheduling = true;
   config.parallel_collective_overlap_limit = overlap_limit;
 
   CHECK(config.collective_broadcast_overlap_limit <=

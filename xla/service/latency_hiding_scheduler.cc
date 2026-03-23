@@ -121,9 +121,17 @@ bool IsNopInstruction(HloOpcode op, const HloInstruction& hlo) {
   return op == HloOpcode::kGetTupleElement || op == HloOpcode::kBitcast ||
          op == HloOpcode::kConstant || op == HloOpcode::kParameter ||
          op == HloOpcode::kBroadcast || op == HloOpcode::kIota ||
+         op == HloOpcode::kTranspose || op == HloOpcode::kSlice ||
+         op == HloOpcode::kReshape || op == HloOpcode::kCopy ||
          hlo.IsEffectiveBitcast(op) ||
          (op == HloOpcode::kTuple && hlo.user_count() == 1 &&
-          hlo.users().front()->opcode() == HloOpcode::kWhile);
+          hlo.users().front()->opcode() == HloOpcode::kWhile) ||
+         (op == HloOpcode::kFusion &&
+          absl::c_all_of(
+              hlo.fused_instructions_computation()->instructions(),
+              [](const HloInstruction* fused_instr) {
+                return IsNopInstruction(fused_instr->opcode(), *fused_instr);
+              }));
 }
 
 bool InstructionDefinesValue(const HloInstruction* instruction,
@@ -1496,72 +1504,6 @@ class ReadySetLt {
                       const char** reason) const {
     HloGraphNode* an = a.node;
     HloGraphNode* bn = b.node;
-    // Schedule according to ForceEarly.
-    CMP_PROPERTY(GetForceEarly(), "kForceEarly");
-    // Schedule according to ForceDelay, if exactly one of the two instructions
-    // has ForceDelay set.
-    CMP_EXPLICIT(!an->GetForceDelay(), !bn->GetForceDelay(), "kForceDelay");
-    // Schedule according to highest ForceDelay first, if both instructions
-    // have ForceDelay set.
-    // returns true if priority of a is lower than b.
-    CMP_EXPLICIT(-an->GetForceDelayPriority(), -bn->GetForceDelayPriority(),
-                 "kForceDelayPriority");
-    // Use the preference value (comes from a heuristic) to choose between
-    // the two candidates. If two preferences are the same regular LHS logic
-    // will run as usual, we take advantage of this fact when initializing
-    // the heuristic algorithm.
-    CMP_PROPERTY(GetPreference(), "kPreference");
-
-    // Update the resource_constrained of the candidate before any
-    // target specific rule is applied so rules can access the
-    // update-to-date value.
-    UpdateCandidateResourceConstrained(a, an);
-    UpdateCandidateResourceConstrained(b, bn);
-
-    const SchedulerConfig& config = sched_state_.config;
-    if (config.force_delay_over_memory_pressure) {
-      if (ABSL_PREDICT_FALSE(has_early_target_scheduling_rule_)) {
-        if (auto value = InvokeTargetSchedulingFunction(
-                early_target_scheduling_rule_, a, b, reason)) {
-          return *value;
-        }
-      }
-
-      // Schedule according to ForceDelayAfterTarget when we executed the
-      // early target scheduling rule.
-      CMP_EXPLICIT(!an->GetForceDelayAfterTarget(),
-                   !bn->GetForceDelayAfterTarget(), "kForceDelayAfterTarget");
-    }
-
-    std::pair<int64_t, int64_t> a_increase = {0, 0};
-    std::pair<int64_t, int64_t> b_increase = {0, 0};
-    bool computed_memory_increases = false;
-    if (config_has_memory_limit_ &&
-        sched_state_.memory_pressure_tracker->memory_usage() >
-            (config_memory_limit_ / 2)) {
-      a_increase = GetMemoryPressureChanges(a, an);
-      b_increase = GetMemoryPressureChanges(b, bn);
-      computed_memory_increases = true;
-
-      if (auto value =
-              MemoryPressurePolicy(an, a_increase, bn, b_increase, reason)) {
-        return *value;
-      }
-    }
-
-    if (!config.force_delay_over_memory_pressure) {
-      if (ABSL_PREDICT_FALSE(has_early_target_scheduling_rule_)) {
-        if (auto value = InvokeTargetSchedulingFunction(
-                early_target_scheduling_rule_, a, b, reason)) {
-          return *value;
-        }
-      }
-
-      // Schedule according to ForceDelayAfterTarget when we executed the
-      // early target scheduling rule.
-      CMP_EXPLICIT(!an->GetForceDelayAfterTarget(),
-                   !bn->GetForceDelayAfterTarget(), "kForceDelayAfterTarget");
-    }
 
     // Some heuristic that try to prioritize unlocking "done" instructions
     // so that we can perform overlap. More fancy heuristics can be used by
@@ -1574,132 +1516,15 @@ class ReadySetLt {
       CMP_EXPLICIT(ShouldScheduleAsyncDone(a, an),
                    ShouldScheduleAsyncDone(b, bn), "kScheduleDone");
     }
-    // The following rule targets the async ops using resources that should
-    // be released right after the op's estimated time cost has past. It
-    // prevents increasing the overlaps of such async ops more than
-    // necessary.
-    HloGraphNode::TimeCost a_past_due =
-        PastDueCyclesForNonextendableResource(an);
-    HloGraphNode::TimeCost b_past_due =
-        PastDueCyclesForNonextendableResource(bn);
-    CMP_EXPLICIT(a_past_due, b_past_due, "kReleaseNonextendable");
 
-    if (ABSL_PREDICT_FALSE(config.enable_release_start_policy)) {
-      // Prioritise scheduling ready "start" ops, to avoid useless extension
-      // of start-done latencies. This benefits future latency ops, as ops
-      // postponed here may be used to hide not-yet-scheduled latency ops.
-      if (auto value = ReleaseStartPolicy(an, bn, reason)) {
-        return *value;
-      }
-    }
-    const bool aggressive_scheduling_policies =
-        config.aggressive_scheduling_policies;
-    if (aggressive_scheduling_policies &&
-        config.prioritize_async_depth_over_stall) {
-      // If an instruction releasing a resource is not resource constrained and
-      // has an async depth of 0, delay it as much as possible to avoid
-      // potential cost model inefficiencies.  For example, if a pair of
-      // async-start and async-done have no dependencies on other ops inside a
-      // loop, the async-start will be pushed to the beginning of the loop.
-      CMP_EXPLICIT(AsyncDepth0CandidateCondition(a, an),
-                   AsyncDepth0CandidateCondition(b, bn), "kStartAtZeroDepth");
-    }
-
-    auto a_readytime = an->GetReadyTime();
-    auto b_readytime = bn->GetReadyTime();
-    if (a_readytime != b_readytime) {  // Quick test to avoid lots of work
-      const ApproximateLatencyEstimator::TimeCost a_ready_interval =
-          std::max(a_readytime - sched_state_.current_time, 0.0);
-      const ApproximateLatencyEstimator::TimeCost b_ready_interval =
-          std::max(b_readytime - sched_state_.current_time, 0.0);
-      // Make sure that between two instructions that are not ready we first
-      // emit the one that causes less stall. This allows to potentially
-      // expose more opportunities for the other to overlap.
-      CMP_EXPLICIT(a_ready_interval < b_ready_interval,
-                   b_ready_interval < a_ready_interval, "kLessStall");
-    }
-    if (config.resource_serializing) {
-      // Prioritize scheduling the instruction which has less serial-resource
-      // conflicts with the resources in flight.  We negate since we want to
-      // prefer those with higher conflicting serial resources.
-      CMP_EXPLICIT(-GetNumConflictingSerialResources(a, an),
-                   -GetNumConflictingSerialResources(b, bn),
-                   "kLessSerialResourceConflict");
-    }
-    if (ABSL_PREDICT_FALSE(aggressive_scheduling_policies &&
-                           !config.prioritize_async_depth_over_stall)) {
-      CMP_EXPLICIT(AsyncDepth0CandidateCondition(a, an),
-                   AsyncDepth0CandidateCondition(b, bn), "kStartAtZeroDepth");
-    }
-    CMP_EXPLICIT(an->DoesReleaseAnyResource() && IsResourceConstrained(a, an),
-                 bn->DoesReleaseAnyResource() && IsResourceConstrained(b, bn),
-                 "kFreeBackedupResource");
-
-    if (aggressive_scheduling_policies) {
-      // Try to favor paths that are dependent of chains of async operations
-      // with long latency as we want to get to them as soon as possible to
-      // overlap them with computation.
-      if (top_down_scheduling_) {
-        CMP_PROPERTY(GetAsyncHeight(), "kAsyncHeight");
-      } else {
-        CMP_PROPERTY(GetAsyncDepth(), "kAsyncDepth");
-      }
-
-      // Favor nodes that are the closest in amount of latency they hide
-      // with the highest amount of latency that needs to be hidden to avoid
-      // wasting / big nodes over small async operations.
-      if (!sched_state_.next_ready_stack.empty()) {
-        HloGraphNode::TimeCost latest_ready =
-            sched_state_.next_ready_stack.front()->GetReadyTime();
-        HloGraphNode::TimeCost a_cost_diff =
-            std::abs(latest_ready - sched_state_.current_time - an->GetCost());
-        HloGraphNode::TimeCost b_cost_diff =
-            std::abs(latest_ready - sched_state_.current_time - bn->GetCost());
-        CMP_EXPLICIT(!an->DoesReleaseAnyResource() && a_cost_diff < b_cost_diff,
-                     !bn->DoesReleaseAnyResource() && b_cost_diff < a_cost_diff,
-                     "kAvoidWaste");
-      }
-    }
-
-    //  Check if any operand is an async done operation of the two ops to be
-    //  compared. Prioritize those to unlock async dones to be scheduled.
-    //  TODO(maggioni): Develop a more complete analysis of the graph to
-    //  prioritize candidates that would more likely unlock more async dones
-    //  to be scheduled.
+    // Delay async-dones (top-down) or async-starts (bottom-up) to maximize
+    // the overlap window.
     if (top_down_scheduling_) {
-      CMP_PROPERTY(HasUserThatIsSupportedAsyncStart(), "kUnlockStart");
+      CMP_EXPLICIT(!an->IsSupportedAsyncDone(), !bn->IsSupportedAsyncDone(),
+                   "kDelayAsyncDone");
     } else {
-      CMP_PROPERTY(HasOperandThatIsSupportedAsyncDone(), "kUnlockDone");
-    }
-
-    if (ABSL_PREDICT_FALSE(has_target_scheduling_rule_)) {
-      if (auto value = InvokeTargetSchedulingFunction(target_scheduling_rule_,
-                                                      a, b, reason)) {
-        return *value;
-      }
-    }
-
-    // If there are no selective overlaps open currently and there will be
-    // overlaps opened in the near future, hold off scheduling instructions
-    // that are valuable for selective overlaps.
-    if (config.enable_selective_resources &&
-        sched_state_.selective_resource_releasers.empty()) {
-      if (auto value = IsValuableForSelectiveOverlap(a, b, reason)) {
-        return *value;
-      }
-    }
-
-    if (aggressive_scheduling_policies) {
-      // Favor nodes that unlock other nodes to be scheduled if possible.
-      // This makes us more flexible in what we can use in scheduling.
-      CMP_PROPERTY(GetReadyNodesIfScheduled(), "kCreatesMoreReadyNodes");
-    }
-    // If we computed memory pressure increase of instructions when we don't
-    // have a better choice let's just choose the one that decreases the
-    // memory pressure.
-    if (computed_memory_increases) {
-      CMP_EXPLICIT(a_increase.first < 0, b_increase.first < 0,
-                   "kDecreaseMemory");
+      CMP_EXPLICIT(!an->IsSupportedAsyncStart(), !bn->IsSupportedAsyncStart(),
+                   "kDelayAsyncStart");
     }
 
     // Finally, break ties with original position
